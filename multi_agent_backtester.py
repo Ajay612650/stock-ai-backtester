@@ -267,9 +267,11 @@ def data_fetcher_agent(state: AgentState) -> Dict[str, Any]:
         start=state["start_date"],
         end=state["end_date"],
         interval=interval,
+        auto_adjust=False,      # <--- Matches TradingView's raw NSE prices
         multi_level_index=False,
         progress=False,
     )
+
     df.dropna(inplace=True)
     if df.empty:
         raise ValueError(
