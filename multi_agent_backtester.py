@@ -72,7 +72,7 @@ BUILTIN_STRATEGIES = {
 
 
 # ==========================================
-# SAVED STRATEGY HELPERS
+# SAVED STRATEGY HELPERS (List / Read / Save / Delete)
 # ==========================================
 def list_saved_strategy_files() -> List[str]:
     if not os.path.exists(SAVED_STRATEGIES_DIR):
@@ -82,19 +82,57 @@ def list_saved_strategy_files() -> List[str]:
 
 def save_uploaded_strategy(filename: str, content_bytes: bytes) -> str:
     safe_name = os.path.basename(filename)
+    if not safe_name.endswith(".py"):
+        safe_name += ".py"
     dest_path = os.path.join(SAVED_STRATEGIES_DIR, safe_name)
     with open(dest_path, "wb") as f:
         f.write(content_bytes)
     return safe_name
 
 
+def read_saved_strategy_code(filename: str) -> str:
+    safe_name = os.path.basename(filename)
+    file_path = os.path.join(SAVED_STRATEGIES_DIR, safe_name)
+    if not os.path.exists(file_path):
+        return ""
+    with open(file_path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def save_strategy_code(filename: str, code_text: str) -> str:
+    safe_name = os.path.basename(filename.strip())
+    if not safe_name.endswith(".py"):
+        safe_name += ".py"
+    dest_path = os.path.join(SAVED_STRATEGIES_DIR, safe_name)
+    with open(dest_path, "w", encoding="utf-8") as f:
+        f.write(code_text)
+    return safe_name
+
+
+def delete_saved_strategy(filename: str) -> bool:
+    safe_name = os.path.basename(filename)
+    file_path = os.path.join(SAVED_STRATEGIES_DIR, safe_name)
+    if os.path.exists(file_path):
+        os.remove(file_path)
+        mod_name = f"saved_strat_{os.path.splitext(safe_name)[0]}"
+        if mod_name in sys.modules:
+            del sys.modules[mod_name]
+        return True
+    return False
+
+
 def load_strategies_from_saved_file(filename: str) -> Dict[str, type]:
     found = {}
-    file_path = os.path.join(SAVED_STRATEGIES_DIR, filename)
+    safe_name = os.path.basename(filename)
+    file_path = os.path.join(SAVED_STRATEGIES_DIR, safe_name)
     if not os.path.exists(file_path):
         return found
 
-    mod_name = f"saved_strat_{os.path.splitext(filename)[0]}"
+    mod_name = f"saved_strat_{os.path.splitext(safe_name)[0]}"
+    # Always reload fresh from disk so in-app edits take effect immediately
+    if mod_name in sys.modules:
+        del sys.modules[mod_name]
+
     spec = importlib.util.spec_from_file_location(mod_name, file_path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
@@ -106,7 +144,7 @@ def load_strategies_from_saved_file(filename: str) -> Dict[str, type]:
             and obj is not bt.Strategy
             and obj.__module__ == mod_name
         ):
-            found[f"{os.path.splitext(filename)[0]}:{name}"] = obj
+            found[f"{os.path.splitext(safe_name)[0]}:{name}"] = obj
     return found
 
 
