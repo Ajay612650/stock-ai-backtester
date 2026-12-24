@@ -13,7 +13,7 @@ from multi_agent_backtester import (
 
 st.set_page_config(page_title="3-Agent Stock Backtester", page_icon="📈", layout="wide")
 
-st.title("📈 3-Agent Stock Strategy Backtester")
+st.title("📈 3-Agent Multi-Stock Strategy Backtester")
 
 NSE_INDEX_URLS = {
     "Nifty 50 (NSE)": "https://www.niftyindices.com/IndexConstituent/ind_nifty50list.csv",
@@ -67,25 +67,41 @@ with st.sidebar:
 
     index_group = st.selectbox(
         "Choose Index / Market",
-        ["Nifty 50 (NSE)", "Nifty 100 (NSE)", "Nifty 200 (NSE)", "US Popular", "Custom Ticker"],
+        ["Nifty 50 (NSE)", "Nifty 100 (NSE)", "Nifty 200 (NSE)", "US Popular", "Custom Ticker(s)"],
     )
 
+    selected_tickers = []
     if index_group in NSE_INDEX_URLS:
         stock_list = fetch_nse_index_symbols(index_group)
-        ticker = st.selectbox(f"Select Stock ({len(stock_list)} available)", stock_list)
+        select_all = st.checkbox(f"Select ALL {len(stock_list)} stocks in {index_group}", value=False)
+        if select_all:
+            selected_tickers = stock_list
+            st.caption(f"✅ All **{len(selected_tickers)}** stocks selected.")
+        else:
+            selected_tickers = st.multiselect(
+                f"Select Stock(s) ({len(stock_list)} available)",
+                options=stock_list,
+                default=[stock_list[0]] if stock_list else [],
+            )
     elif index_group == "US Popular":
-        ticker = st.selectbox("Select US Stock", US_POPULAR)
+        select_all_us = st.checkbox(f"Select ALL {len(US_POPULAR)} US stocks", value=False)
+        if select_all_us:
+            selected_tickers = US_POPULAR
+        else:
+            selected_tickers = st.multiselect(
+                "Select US Stock(s)", options=US_POPULAR, default=["AAPL"]
+            )
     else:
-        ticker = st.text_input(
-            "Enter Yahoo Finance Ticker",
-            value="TATASTEEL.NS",
+        raw_tickers = st.text_input(
+            "Enter Yahoo Finance Ticker(s) separated by comma",
+            value="RELIANCE.NS, TATASTEEL.NS",
             help="Add .NS for NSE or .BO for BSE (e.g. TATASTEEL.NS, RELIANCE.NS).",
-        ).strip().upper()
+        )
+        selected_tickers = [t.strip().upper() for t in raw_tickers.split(",") if t.strip()]
 
     tf_label = st.selectbox("Timeframe (Candle Interval)", list(TIMEFRAMES.keys()), index=0)
     interval = TIMEFRAMES[tf_label]
 
-    # Set smart default start date based on Yahoo Finance limits
     if interval in ("5m", "15m"):
         default_start = date.today() - timedelta(days=55)
         st.caption("ℹ️ Yahoo Finance typically limits 5m/15m history to the last ~60 days.")
@@ -140,20 +156,28 @@ with st.sidebar:
     run_btn = st.button("🚀 Run 3-Agent Pipeline", type="primary", width="stretch")
 
 if run_btn:
-    if not ticker:
-        st.error("Please select or enter a valid stock ticker.")
+    if not selected_tickers:
+        st.error("Please select at least one stock ticker.")
     elif not selected_strategies:
         st.error("Please select at least one strategy.")
     elif start_date >= end_date:
         st.error("Start date must be before end date.")
     else:
-        with st.status("Running 3-Agent Pipeline...", expanded=True) as status:
-            st.write(f"🤖 **Agent 1:** Fetching {ticker} ({interval}) market data...")
-            st.write("⚙️ **Agent 2:** Backtesting with Stop Loss / Take Profit & logging trades...")
-            st.write("📊 **Agent 3:** Generating Excel report & dashboard...")
+        combined_results = []
+        combined_trades_rows = []
+        per_stock_data = {}
+        failed_tickers = []
 
+        progress = st.progress(0, text="Starting multi-stock backtest...")
+        total = len(selected_tickers)
+
+        for idx, tkr in enumerate(selected_tickers):
+            progress.progress(
+                idx / total,
+                text=f"Backtesting {tkr} ({idx + 1}/{total}) [{interval}]..."
+            )
             initial_state = {
-                "ticker": ticker,
+                "ticker": tkr,
                 "start_date": start_date.strftime("%Y-%m-%d"),
                 "end_date": end_date.strftime("%Y-%m-%d"),
                 "interval": interval,
@@ -165,52 +189,101 @@ if run_btn:
                 "tp_value": tp_value,
                 "strategies_to_run": selected_strategies,
             }
-
             try:
                 final_state = backtest_pipeline.invoke(initial_state)
-                status.update(label="Pipeline Complete!", state="complete", expanded=False)
+                combined_results.extend(final_state["backtest_results"])
 
-                st.session_state["final_state"] = final_state
-                st.session_state["results_df"] = pd.DataFrame(final_state["backtest_results"])
-                st.session_state["equity_df"] = pd.read_csv(
-                    final_state["equity_curves_file"], index_col=0, parse_dates=True
-                )
-                st.session_state["price_df"] = pd.read_csv(
-                    final_state["data_file"], index_col=0, parse_dates=True
-                )
+                for sname, tlist in final_state["trade_logs"].items():
+                    for tr in tlist:
+                        row = {"Ticker": tkr, "Strategy": sname}
+                        row.update(tr)
+                        combined_trades_rows.append(row)
+
+                per_stock_data[tkr] = {
+                    "trade_logs": final_state["trade_logs"],
+                    "equity_df": pd.read_csv(
+                        final_state["equity_curves_file"], index_col=0, parse_dates=True
+                    ),
+                    "price_df": pd.read_csv(
+                        final_state["data_file"], index_col=0, parse_dates=True
+                    ),
+                }
             except Exception as e:
-                status.update(label="Pipeline Failed", state="error")
-                st.error(f"Error: {e}")
+                failed_tickers.append(f"{tkr}: {e}")
 
-if "final_state" in st.session_state:
-    final_state = st.session_state["final_state"]
-    results_df = st.session_state["results_df"]
-    equity_df = st.session_state["equity_df"]
-    price_df = st.session_state["price_df"]
-    trade_logs = final_state["trade_logs"]
+        progress.progress(1.0, text="Done!")
 
-    st.success(final_state["summary_text"])
+        if not combined_results:
+            st.error("All selected stocks failed to backtest.")
+            if failed_tickers:
+                with st.expander("See errors"):
+                    for err in failed_tickers:
+                        st.write(err)
+        else:
+            results_df = pd.DataFrame(combined_results).sort_values(
+                by="Total_Return_Pct", ascending=False
+            ).reset_index(drop=True)
+            trades_df = pd.DataFrame(combined_trades_rows) if combined_trades_rows else pd.DataFrame()
 
-    best_row = results_df.sort_values(by="Total_Return_Pct", ascending=False).iloc[0]
+            # Build combined Excel in memory for download
+            excel_buf = io.BytesIO()
+            with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
+                results_df.to_excel(writer, sheet_name="Summary", index=False)
+                if not trades_df.empty:
+                    trades_df.to_excel(writer, sheet_name="Trade_Logs", index=False)
+            excel_bytes = excel_buf.getvalue()
+
+            st.session_state["batch_results_df"] = results_df
+            st.session_state["batch_trades_df"] = trades_df
+            st.session_state["batch_per_stock"] = per_stock_data
+            st.session_state["batch_excel"] = excel_bytes
+            st.session_state["batch_interval"] = interval
+            st.session_state["batch_failed"] = failed_tickers
+
+if "batch_results_df" in st.session_state:
+    results_df = st.session_state["batch_results_df"]
+    trades_df = st.session_state["batch_trades_df"]
+    per_stock_data = st.session_state["batch_per_stock"]
+    interval = st.session_state["batch_interval"]
+    failed_tickers = st.session_state["batch_failed"]
+
+    st.success(
+        f"Completed backtest across **{len(per_stock_data)}** stock(s) [{interval}] "
+        f"({len(results_df)} strategy runs, Buy & Hold excluded)."
+    )
+    if failed_tickers:
+        with st.expander(f"⚠️ {len(failed_tickers)} stock(s) skipped"):
+            for err in failed_tickers:
+                st.write(err)
+
+    best_row = results_df.iloc[0]
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Best Strategy", best_row["Strategy"])
-    c2.metric("Best Return", f"{best_row['Total_Return_Pct']}%")
+    c1.metric("Top Stock / Strategy", f"{best_row['Ticker']} · {best_row['Strategy']}")
+    c2.metric("Top Return", f"{best_row['Total_Return_Pct']}%")
     c3.metric("Max Drawdown", f"{best_row['Max_Drawdown_Pct']}%")
     c4.metric("Total Trades", int(best_row["Total_Trades"]))
 
     tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        "📊 All Stocks Summary",
         "🕯️ Candlestick & Trades",
         "📋 Trade Log (Entry/Exit/P&L)",
         "📈 Equity Curves",
-        "📊 Summary Table",
         "⬇️ Downloads",
     ])
 
     with tab1:
-        strat_choices = list(trade_logs.keys())
+        st.dataframe(results_df, width="stretch", hide_index=True)
+
+    with tab2:
+        stock_keys = list(per_stock_data.keys())
+        chosen_tkr = st.selectbox("Select Stock to Inspect", stock_keys, key="candle_stock")
+        stock_info = per_stock_data[chosen_tkr]
+        strat_choices = list(stock_info["trade_logs"].keys())
+
         if strat_choices:
-            chosen_strat = st.selectbox("Select Strategy to Plot on Candlestick Chart", strat_choices)
-            tdf = pd.DataFrame(trade_logs[chosen_strat])
+            chosen_strat = st.selectbox("Select Strategy", strat_choices, key="candle_strat")
+            tdf = pd.DataFrame(stock_info["trade_logs"][chosen_strat])
+            price_df = stock_info["price_df"]
 
             candle_fig = go.Figure(data=[go.Candlestick(
                 x=price_df.index,
@@ -218,22 +291,19 @@ if "final_state" in st.session_state:
                 high=price_df["High"],
                 low=price_df["Low"],
                 close=price_df["Close"],
-                name=final_state["ticker"],
+                name=chosen_tkr,
             )])
 
             if not tdf.empty:
-                entry_dates = pd.to_datetime(tdf["Entry Date/Time"])
-                exit_dates = pd.to_datetime(tdf["Exit Date/Time"])
-
                 candle_fig.add_trace(go.Scatter(
-                    x=entry_dates,
+                    x=pd.to_datetime(tdf["Entry Date/Time"]),
                     y=tdf["Entry Price"],
                     mode="markers",
                     marker=dict(symbol="triangle-up", size=12, color="lime"),
                     name="Buy (Entry)",
                 ))
                 candle_fig.add_trace(go.Scatter(
-                    x=exit_dates,
+                    x=pd.to_datetime(tdf["Exit Date/Time"]),
                     y=tdf["Exit Price"],
                     mode="markers",
                     marker=dict(symbol="triangle-down", size=12, color="red"),
@@ -241,34 +311,28 @@ if "final_state" in st.session_state:
                 ))
 
             candle_fig.update_layout(
-                title=f"{final_state['ticker']} ({final_state.get('interval', '1d')}) Candlestick Chart with {chosen_strat} Trades",
+                title=f"{chosen_tkr} ({interval}) Candlestick Chart with {chosen_strat} Trades",
                 xaxis_title="Date / Time",
                 yaxis_title="Price",
                 xaxis_rangeslider_visible=False,
                 height=520,
             )
             st.plotly_chart(candle_fig, width="stretch")
-        else:
-            st.info("No strategy trades to display.")
-
-    with tab2:
-        if trade_logs:
-            chosen_log = st.selectbox("Select Strategy Trade Log", list(trade_logs.keys()), key="log_select")
-            trades_list = trade_logs[chosen_log]
-            if trades_list:
-                log_df = pd.DataFrame(trades_list)
-                st.dataframe(log_df, width="stretch", hide_index=True)
-            else:
-                st.info(f"No closed trades occurred for {chosen_log} in this date range.")
-        else:
-            st.info("No trade logs available.")
 
     with tab3:
+        if not trades_df.empty:
+            st.dataframe(trades_df, width="stretch", hide_index=True)
+        else:
+            st.info("No closed trades occurred for the selected stocks and date range.")
+
+    with tab4:
+        chosen_eq_tkr = st.selectbox("Select Stock Equity Curve", list(per_stock_data.keys()), key="eq_stock")
+        equity_df = per_stock_data[chosen_eq_tkr]["equity_df"]
         fig = go.Figure()
         for col in equity_df.columns:
             fig.add_trace(go.Scatter(x=equity_df.index, y=equity_df[col], mode="lines", name=col))
         fig.update_layout(
-            title=f"{final_state['ticker']} ({final_state.get('interval', '1d')}) Portfolio Value Over Time",
+            title=f"{chosen_eq_tkr} ({interval}) Portfolio Value Over Time",
             xaxis_title="Date / Time",
             yaxis_title="Portfolio Value",
             hovermode="x unified",
@@ -276,24 +340,11 @@ if "final_state" in st.session_state:
         )
         st.plotly_chart(fig, width="stretch")
 
-    with tab4:
-        st.dataframe(results_df, width="stretch", hide_index=True)
-
     with tab5:
-        d1, d2 = st.columns(2)
-        with open(final_state["excel_report_path"], "rb") as f:
-            d1.download_button(
-                "📥 Download Excel Report (.xlsx)",
-                data=f.read(),
-                file_name=final_state["excel_report_path"],
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                width="stretch",
-            )
-        with open(final_state["dashboard_path"], "rb") as f:
-            d2.download_button(
-                "📥 Download HTML Dashboard (.html)",
-                data=f.read(),
-                file_name=final_state["dashboard_path"],
-                mime="text/html",
-                width="stretch",
-            )
+        st.download_button(
+            "📥 Download Combined Multi-Stock Excel Report (.xlsx)",
+            data=st.session_state["batch_excel"],
+            file_name=f"MultiStock_Backtest_Report_{interval}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            width="stretch",
+        )
