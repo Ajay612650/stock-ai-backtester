@@ -1,3 +1,5 @@
+import io
+import requests
 import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
@@ -13,31 +15,87 @@ st.set_page_config(page_title="3-Agent Stock Backtester", page_icon="📈", layo
 
 st.title("📈 3-Agent Stock Strategy Backtester")
 
-POPULAR_STOCKS = [
-    "RELIANCE.NS",
-    "TCS.NS",
-    "INFY.NS",
-    "HDFCBANK.NS",
-    "ICICIBANK.NS",
-    "SBIN.NS",
-    "TATAMOTORS.NS",
-    "ITC.NS",
-    "AAPL",
-    "MSFT",
-    "NVDA",
-    "TSLA",
-    "Custom Ticker...",
+NSE_INDEX_URLS = {
+    "Nifty 50 (NSE)": "https://www.niftyindices.com/IndexConstituent/ind_nifty50list.csv",
+    "Nifty 100 (NSE)": "https://www.niftyindices.com/IndexConstituent/ind_nifty100list.csv",
+    "Nifty 200 (NSE)": "https://www.niftyindices.com/IndexConstituent/ind_nifty200list.csv",
+}
+
+FALLBACK_NIFTY50 = [
+    "ADANIENT.NS", "ADANIPORTS.NS", "APOLLOHOSP.NS", "ASIANPAINT.NS", "AXISBANK.NS",
+    "BAJAJ-AUTO.NS", "BAJFINANCE.NS", "BAJAJFINSV.NS", "BEL.NS", "BHARTIARTL.NS",
+    "BSE.NS", "CIPLA.NS", "COALINDIA.NS", "DRREDDY.NS", "EICHERMOT.NS",
+    "ETERNAL.NS", "GRASIM.NS", "HCLTECH.NS", "HDFCBANK.NS", "HDFCLIFE.NS",
+    "HINDALCO.NS", "HINDUNILVR.NS", "ICICIBANK.NS", "INDIGO.NS", "INFY.NS",
+    "ITC.NS", "JIOFIN.NS", "JSWSTEEL.NS", "KOTAKBANK.NS", "LT.NS",
+    "M&M.NS", "MARUTI.NS", "MAXHEALTH.NS", "NESTLEIND.NS", "NTPC.NS",
+    "ONGC.NS", "POWERGRID.NS", "RELIANCE.NS", "SBILIFE.NS", "SBIN.NS",
+    "SHRIRAMFIN.NS", "SUNPHARMA.NS", "TATACONSUM.NS", "TATASTEEL.NS", "TCS.NS",
+    "TECHM.NS", "TITAN.NS", "TMPV.NS", "TRENT.NS", "ULTRACEMCO.NS",
 ]
 
-with st.sidebar:
-    st.header("1. Stock & Date Range")
-    selected_stock = st.selectbox("Choose Stock from List", POPULAR_STOCKS)
-    if selected_stock == "Custom Ticker...":
-        ticker = st.text_input("Enter Yahoo Finance Ticker", value="RELIANCE.NS").strip().upper()
-    else:
-        ticker = selected_stock
+US_POPULAR = ["AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "GOOGL", "META"]
 
-    start_date = st.date_input("Start Date", value=date.today() - timedelta(days=3 * 365))
+TIMEFRAMES = {
+    "Daily (1d)": "1d",
+    "Weekly (1wk)": "1wk",
+    "Monthly (1mo)": "1mo",
+    "1 Hour (1h) - Max 2 yrs": "1h",
+    "15 Min (15m) - Max 60 days": "15m",
+    "5 Min (5m) - Max 60 days": "5m",
+}
+
+
+@st.cache_data(ttl=86400)
+def fetch_nse_index_symbols(index_label: str):
+    url = NSE_INDEX_URLS.get(index_label)
+    if not url:
+        return FALLBACK_NIFTY50
+    try:
+        headers = {"User-Agent": "Mozilla/5.0"}
+        resp = requests.get(url, headers=headers, timeout=10)
+        resp.raise_for_status()
+        df = pd.read_csv(io.StringIO(resp.text))
+        symbols = sorted([f"{s.strip()}.NS" for s in df["Symbol"].dropna().unique()])
+        return symbols if symbols else FALLBACK_NIFTY50
+    except Exception:
+        return FALLBACK_NIFTY50
+
+
+with st.sidebar:
+    st.header("1. Stock, Index & Timeframe")
+
+    index_group = st.selectbox(
+        "Choose Index / Market",
+        ["Nifty 50 (NSE)", "Nifty 100 (NSE)", "Nifty 200 (NSE)", "US Popular", "Custom Ticker"],
+    )
+
+    if index_group in NSE_INDEX_URLS:
+        stock_list = fetch_nse_index_symbols(index_group)
+        ticker = st.selectbox(f"Select Stock ({len(stock_list)} available)", stock_list)
+    elif index_group == "US Popular":
+        ticker = st.selectbox("Select US Stock", US_POPULAR)
+    else:
+        ticker = st.text_input(
+            "Enter Yahoo Finance Ticker",
+            value="TATASTEEL.NS",
+            help="Add .NS for NSE or .BO for BSE (e.g. TATASTEEL.NS, RELIANCE.NS).",
+        ).strip().upper()
+
+    tf_label = st.selectbox("Timeframe (Candle Interval)", list(TIMEFRAMES.keys()), index=0)
+    interval = TIMEFRAMES[tf_label]
+
+    # Set smart default start date based on Yahoo Finance limits
+    if interval in ("5m", "15m"):
+        default_start = date.today() - timedelta(days=55)
+        st.caption("ℹ️ Yahoo Finance typically limits 5m/15m history to the last ~60 days.")
+    elif interval == "1h":
+        default_start = date.today() - timedelta(days=365)
+        st.caption("ℹ️ Yahoo Finance typically limits 1h history to the last ~730 days.")
+    else:
+        default_start = date.today() - timedelta(days=3 * 365)
+
+    start_date = st.date_input("Start Date", value=default_start)
     end_date = st.date_input("End Date", value=date.today())
 
     st.divider()
@@ -62,7 +120,6 @@ with st.sidebar:
     st.divider()
     st.header("3. Strategies Library")
 
-    # Upload & permanently save new strategies
     uploaded_file = st.file_uploader("Upload & Save New Strategy (.py)", type=["py"])
     if uploaded_file is not None:
         if st.button("💾 Save Strategy to Library", width="stretch"):
@@ -91,7 +148,7 @@ if run_btn:
         st.error("Start date must be before end date.")
     else:
         with st.status("Running 3-Agent Pipeline...", expanded=True) as status:
-            st.write("🤖 **Agent 1:** Fetching market data...")
+            st.write(f"🤖 **Agent 1:** Fetching {ticker} ({interval}) market data...")
             st.write("⚙️ **Agent 2:** Backtesting with Stop Loss / Take Profit & logging trades...")
             st.write("📊 **Agent 3:** Generating Excel report & dashboard...")
 
@@ -99,6 +156,7 @@ if run_btn:
                 "ticker": ticker,
                 "start_date": start_date.strftime("%Y-%m-%d"),
                 "end_date": end_date.strftime("%Y-%m-%d"),
+                "interval": interval,
                 "initial_cash": initial_cash,
                 "commission_pct": commission_pct,
                 "sl_mode": sl_mode,
@@ -183,8 +241,8 @@ if "final_state" in st.session_state:
                 ))
 
             candle_fig.update_layout(
-                title=f"{final_state['ticker']} Candlestick Chart with {chosen_strat} Trades",
-                xaxis_title="Date",
+                title=f"{final_state['ticker']} ({final_state.get('interval', '1d')}) Candlestick Chart with {chosen_strat} Trades",
+                xaxis_title="Date / Time",
                 yaxis_title="Price",
                 xaxis_rangeslider_visible=False,
                 height=520,
@@ -210,8 +268,8 @@ if "final_state" in st.session_state:
         for col in equity_df.columns:
             fig.add_trace(go.Scatter(x=equity_df.index, y=equity_df[col], mode="lines", name=col))
         fig.update_layout(
-            title=f"{final_state['ticker']} Portfolio Value Over Time",
-            xaxis_title="Date",
+            title=f"{final_state['ticker']} ({final_state.get('interval', '1d')}) Portfolio Value Over Time",
+            xaxis_title="Date / Time",
             yaxis_title="Portfolio Value",
             hovermode="x unified",
             height=450,
