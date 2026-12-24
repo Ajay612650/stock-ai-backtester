@@ -111,7 +111,7 @@ def load_strategies_from_saved_file(filename: str) -> Dict[str, type]:
 
 
 # ==========================================
-# RISK & TRADE-LOGGING WRAPPER
+# RISK & TRADE-LOGGING WRAPPER (Long + Short)
 # ==========================================
 def wrap_strategy_with_risk_and_logging(
     base_cls: type,
@@ -120,22 +120,29 @@ def wrap_strategy_with_risk_and_logging(
     tp_mode: str,
     tp_value: float,
     trade_log_store: List[Dict[str, Any]],
+    initial_cash: float,
 ) -> type:
+    """
+    Accurately logs BOTH Long (BUY) and Short (SELL) trades with exact
+    entry/exit dates, prices, position type, stock return %, and capital return %.
+    """
     class RiskManagedStrategy(base_cls):
         def __init__(self):
             super().__init__()
-            self._open_entry_dt = None
-            self._open_entry_price = None
-            self._open_size = 0
-            self._exit_reason = "Strategy Signal"
+            self._log_open_dt = None
+            self._log_open_price = None
+            self._log_open_size = 0
+            self._log_direction = None   # "BUY (Long)" or "SELL (Short)"
+            self._log_exit_reason = "Strategy Signal"
 
         def next(self):
-            if self.position and self._open_entry_price is not None:
+            if self.position and self._log_open_price is not None:
                 current_price = self.data.close[0]
                 size = abs(self.position.size)
-                price_diff = current_price - self._open_entry_price
+                is_long = self.position.size > 0
+                price_diff = (current_price - self._log_open_price) if is_long else (self._log_open_price - current_price)
                 unrealized_pnl = price_diff * size
-                pct_change = (price_diff / self._open_entry_price) * 100.0
+                pct_change = (price_diff / self._log_open_price) * 100.0
 
                 hit_sl = (
                     (sl_mode == "Percent" and sl_value > 0 and pct_change <= -sl_value)
@@ -147,40 +154,62 @@ def wrap_strategy_with_risk_and_logging(
                 )
 
                 if hit_sl:
-                    self._exit_reason = "Stop Loss"
+                    self._log_exit_reason = "Stop Loss"
                     self.close()
                     return
                 if hit_tp:
-                    self._exit_reason = "Take Profit"
+                    self._log_exit_reason = "Take Profit"
                     self.close()
                     return
 
-            self._exit_reason = "Strategy Signal"
+            self._log_exit_reason = "Strategy Signal"
             super().next()
 
         def notify_order(self, order):
             if order.status == order.Completed:
                 dt_str = self.data.datetime.datetime(0).strftime("%Y-%m-%d %H:%M")
-                if order.isbuy() and self._open_entry_price is None:
-                    self._open_entry_dt = dt_str
-                    self._open_entry_price = round(float(order.executed.price), 2)
-                    self._open_size = abs(order.executed.size)
-                elif order.issell() and self._open_entry_price is not None:
-                    exit_price = round(float(order.executed.price), 2)
-                    gross_pnl = (exit_price - self._open_entry_price) * self._open_size
+                exec_price = round(float(order.executed.price), 2)
+                exec_size = abs(order.executed.size)
+
+                # Case 1: Opening a NEW position (Long via Buy or Short via Sell)
+                if self._log_open_price is None:
+                    self._log_open_dt = dt_str
+                    self._log_open_price = exec_price
+                    self._log_open_size = exec_size
+                    self._log_direction = "BUY (Long)" if order.isbuy() else "SELL (Short)"
+
+                # Case 2: Closing the EXISTING position
+                else:
+                    is_long = self._log_direction == "BUY (Long)"
+                    if is_long:
+                        gross_pnl = (exec_price - self._log_open_price) * self._log_open_size
+                        stock_ret_pct = ((exec_price - self._log_open_price) / self._log_open_price) * 100.0
+                    else:
+                        gross_pnl = (self._log_open_price - exec_price) * self._log_open_size
+                        stock_ret_pct = ((self._log_open_price - exec_price) / self._log_open_price) * 100.0
+
+                    capital_ret_pct = (gross_pnl / initial_cash) * 100.0 if initial_cash > 0 else 0.0
+                    reason = getattr(self, "_last_exit_reason", self._log_exit_reason)
+
                     trade_log_store.append({
-                        "Entry Date/Time": self._open_entry_dt,
-                        "Entry Price": self._open_entry_price,
+                        "Position Type": self._log_direction,
+                        "Entry Date/Time": self._log_open_dt,
+                        "Entry Price": self._log_open_price,
                         "Exit Date/Time": dt_str,
-                        "Exit Price": exit_price,
-                        "Qty": int(self._open_size),
-                        "Exit Reason": self._exit_reason,
+                        "Exit Price": exec_price,
+                        "Qty": int(self._log_open_size),
+                        "Exit Reason": reason,
                         "P&L": round(float(gross_pnl), 2),
+                        "Return % (Stock)": round(float(stock_ret_pct), 2),
+                        "Return % (Capital)": round(float(capital_ret_pct), 2),
                     })
-                    self._open_entry_dt = None
-                    self._open_entry_price = None
-                    self._open_size = 0
-                    self._exit_reason = "Strategy Signal"
+
+                    # Reset for next trade
+                    self._log_open_dt = None
+                    self._log_open_price = None
+                    self._log_open_size = 0
+                    self._log_direction = None
+                    self._log_exit_reason = "Strategy Signal"
 
             if hasattr(super(), "notify_order"):
                 super().notify_order(order)
@@ -258,7 +287,7 @@ def backtester_agent(state: AgentState) -> Dict[str, Any]:
     for strat_name, strat_class in active_strategies.items():
         trade_store: List[Dict[str, Any]] = []
         wrapped_cls = wrap_strategy_with_risk_and_logging(
-            strat_class, sl_mode, sl_value, tp_mode, tp_value, trade_store
+            strat_class, sl_mode, sl_value, tp_mode, tp_value, trade_store, initial_cash
         )
 
         cerebro = bt.Cerebro()
