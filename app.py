@@ -1,4 +1,5 @@
 import io
+import ast
 import requests
 import streamlit as st
 import pandas as pd
@@ -9,6 +10,9 @@ from multi_agent_backtester import (
     app as backtest_pipeline,
     list_saved_strategy_files,
     save_uploaded_strategy,
+    read_saved_strategy_code,
+    save_strategy_code,
+    delete_saved_strategy,
 )
 
 st.set_page_config(page_title="3-Agent Stock Backtester", page_icon="📈", layout="wide")
@@ -44,6 +48,25 @@ TIMEFRAMES = {
     "15 Min (15m) - Max 60 days": "15m",
     "5 Min (5m) - Max 60 days": "5m",
 }
+
+STARTER_TEMPLATE = """import backtrader as bt
+
+
+class MyCustomStrategy(bt.Strategy):
+    params = (('fast', 10), ('slow', 30),)
+
+    def __init__(self):
+        self.crossover = bt.indicators.CrossOver(
+            bt.indicators.SMA(period=self.params.fast),
+            bt.indicators.SMA(period=self.params.slow),
+        )
+
+    def next(self):
+        if not self.position and self.crossover > 0:
+            self.buy()
+        elif self.position and self.crossover < 0:
+            self.sell()
+"""
 
 
 @st.cache_data(ttl=86400)
@@ -144,6 +167,20 @@ with st.sidebar:
             st.rerun()
 
     saved_files = list_saved_strategy_files()
+
+    # Quick delete control for saved strategies
+    if saved_files:
+        with st.expander("🗑️ Manage / Remove Saved Strategies"):
+            to_delete = st.selectbox(
+                "Choose strategy to remove",
+                options=saved_files,
+                key="sidebar_delete_select",
+            )
+            if st.button("🗑️ Delete Selected Strategy", width="stretch"):
+                if delete_saved_strategy(to_delete):
+                    st.success(f"Removed '{to_delete}'.")
+                    st.rerun()
+
     strategy_options = ["SMA_Crossover", "RSI_MeanReversion"] + [f"file:{f}" for f in saved_files]
 
     selected_strategies = st.multiselect(
@@ -225,7 +262,6 @@ if run_btn:
             ).reset_index(drop=True)
             trades_df = pd.DataFrame(combined_trades_rows) if combined_trades_rows else pd.DataFrame()
 
-            # Build combined Excel in memory for download
             excel_buf = io.BytesIO()
             with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
                 results_df.to_excel(writer, sheet_name="Summary", index=False)
@@ -240,6 +276,18 @@ if run_btn:
             st.session_state["batch_interval"] = interval
             st.session_state["batch_failed"] = failed_tickers
 
+# ==========================================
+# MAIN TABS (Strategy Editor is always accessible)
+# ==========================================
+tab_summary, tab_candle, tab_trades, tab_equity, tab_downloads, tab_editor = st.tabs([
+    "📊 All Stocks Summary",
+    "🕯️ Candlestick & Trades",
+    "📋 Trade Log (Entry/Exit/P&L)",
+    "📈 Equity Curves",
+    "⬇️ Downloads",
+    "🛠️ Strategy Editor",
+])
+
 if "batch_results_df" in st.session_state:
     results_df = st.session_state["batch_results_df"]
     trades_df = st.session_state["batch_trades_df"]
@@ -247,34 +295,26 @@ if "batch_results_df" in st.session_state:
     interval = st.session_state["batch_interval"]
     failed_tickers = st.session_state["batch_failed"]
 
-    st.success(
-        f"Completed backtest across **{len(per_stock_data)}** stock(s) [{interval}] "
-        f"({len(results_df)} strategy runs, Buy & Hold excluded)."
-    )
-    if failed_tickers:
-        with st.expander(f"⚠️ {len(failed_tickers)} stock(s) skipped"):
-            for err in failed_tickers:
-                st.write(err)
+    with tab_summary:
+        st.success(
+            f"Completed backtest across **{len(per_stock_data)}** stock(s) [{interval}] "
+            f"({len(results_df)} strategy runs, Buy & Hold excluded)."
+        )
+        if failed_tickers:
+            with st.expander(f"⚠️ {len(failed_tickers)} stock(s) skipped"):
+                for err in failed_tickers:
+                    st.write(err)
 
-    best_row = results_df.iloc[0]
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Top Stock / Strategy", f"{best_row['Ticker']} · {best_row['Strategy']}")
-    c2.metric("Top Return", f"{best_row['Total_Return_Pct']}%")
-    c3.metric("Max Drawdown", f"{best_row['Max_Drawdown_Pct']}%")
-    c4.metric("Total Trades", int(best_row["Total_Trades"]))
+        best_row = results_df.iloc[0]
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Top Stock / Strategy", f"{best_row['Ticker']} · {best_row['Strategy']}")
+        c2.metric("Top Return", f"{best_row['Total_Return_Pct']}%")
+        c3.metric("Max Drawdown", f"{best_row['Max_Drawdown_Pct']}%")
+        c4.metric("Total Trades", int(best_row["Total_Trades"]))
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
-        "📊 All Stocks Summary",
-        "🕯️ Candlestick & Trades",
-        "📋 Trade Log (Entry/Exit/P&L)",
-        "📈 Equity Curves",
-        "⬇️ Downloads",
-    ])
-
-    with tab1:
         st.dataframe(results_df, width="stretch", hide_index=True)
 
-    with tab2:
+    with tab_candle:
         stock_keys = list(per_stock_data.keys())
         chosen_tkr = st.selectbox("Select Stock to Inspect", stock_keys, key="candle_stock")
         stock_info = per_stock_data[chosen_tkr]
@@ -300,14 +340,14 @@ if "batch_results_df" in st.session_state:
                     y=tdf["Entry Price"],
                     mode="markers",
                     marker=dict(symbol="triangle-up", size=12, color="lime"),
-                    name="Buy (Entry)",
+                    name="Entry",
                 ))
                 candle_fig.add_trace(go.Scatter(
                     x=pd.to_datetime(tdf["Exit Date/Time"]),
                     y=tdf["Exit Price"],
                     mode="markers",
                     marker=dict(symbol="triangle-down", size=12, color="red"),
-                    name="Sell (Exit)",
+                    name="Exit",
                 ))
 
             candle_fig.update_layout(
@@ -319,13 +359,13 @@ if "batch_results_df" in st.session_state:
             )
             st.plotly_chart(candle_fig, width="stretch")
 
-    with tab3:
+    with tab_trades:
         if not trades_df.empty:
             st.dataframe(trades_df, width="stretch", hide_index=True)
         else:
             st.info("No closed trades occurred for the selected stocks and date range.")
 
-    with tab4:
+    with tab_equity:
         chosen_eq_tkr = st.selectbox("Select Stock Equity Curve", list(per_stock_data.keys()), key="eq_stock")
         equity_df = per_stock_data[chosen_eq_tkr]["equity_df"]
         fig = go.Figure()
@@ -340,7 +380,7 @@ if "batch_results_df" in st.session_state:
         )
         st.plotly_chart(fig, width="stretch")
 
-    with tab5:
+    with tab_downloads:
         st.download_button(
             "📥 Download Combined Multi-Stock Excel Report (.xlsx)",
             data=st.session_state["batch_excel"],
@@ -348,3 +388,67 @@ if "batch_results_df" in st.session_state:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             width="stretch",
         )
+else:
+    for t in (tab_summary, tab_candle, tab_trades, tab_equity, tab_downloads):
+        with t:
+            st.info("Select your stock(s) and strategy in the sidebar, then click **Run 3-Agent Pipeline**.")
+
+# ==========================================
+# IN-APP STRATEGY CODE EDITOR TAB
+# ==========================================
+with tab_editor:
+    st.subheader("🛠️ In-App Strategy Code Editor")
+    st.caption(
+        "Edit an existing saved strategy, create a brand-new `.py` strategy, "
+        "check syntax before saving, or delete strategies from your library."
+    )
+
+    editor_options = ["➕ Create New Strategy..."] + list_saved_strategy_files()
+    selected_to_edit = st.selectbox(
+        "Choose a Saved Strategy to Edit (or Create New)",
+        options=editor_options,
+        key="editor_file_select",
+    )
+
+    if selected_to_edit == "➕ Create New Strategy...":
+        default_filename = "my_new_strategy.py"
+        initial_code = STARTER_TEMPLATE
+    else:
+        default_filename = selected_to_edit
+        initial_code = read_saved_strategy_code(selected_to_edit)
+
+    filename_input = st.text_input(
+        "Filename (.py)",
+        value=default_filename,
+        key=f"editor_fname_{selected_to_edit}",
+    )
+
+    code_input = st.text_area(
+        "Python Strategy Code",
+        value=initial_code,
+        height=420,
+        key=f"editor_code_{selected_to_edit}",
+    )
+
+    col_save, col_del = st.columns([3, 1])
+
+    with col_save:
+        if st.button("💾 Save Changes", type="primary", width="stretch"):
+            if not filename_input.strip():
+                st.error("Please enter a valid filename.")
+            else:
+                try:
+                    # Validate Python syntax before saving
+                    ast.parse(code_input)
+                    saved_name = save_strategy_code(filename_input, code_input)
+                    st.success(f"Saved '{saved_name}'! Select it in the sidebar to backtest.")
+                    st.rerun()
+                except SyntaxError as e:
+                    st.error(f"Syntax error on line {e.lineno}: {e.msg}")
+
+    with col_del:
+        if selected_to_edit != "➕ Create New Strategy...":
+            if st.button("🗑️ Delete File", width="stretch"):
+                if delete_saved_strategy(selected_to_edit):
+                    st.success(f"Deleted '{selected_to_edit}'.")
+                    st.rerun()
