@@ -20,13 +20,13 @@ class AgentState(TypedDict):
     ticker: str
     start_date: str
     end_date: str
-    interval: str          # "1d", "1wk", "1mo", "1h", "15m", "5m"
+    interval: str
     data_file: str
     initial_cash: float
     commission_pct: float
-    sl_mode: str           # "None", "Percent", "Amount"
+    sl_mode: str
     sl_value: float
-    tp_mode: str           # "None", "Percent", "Amount"
+    tp_mode: str
     tp_value: float
     strategies_to_run: List[str]
     backtest_results: List[Dict[str, Any]]
@@ -189,7 +189,7 @@ def wrap_strategy_with_risk_and_logging(
 
 
 # ==========================================
-# AGENT 1: DATA FETCHER (with Timeframe)
+# AGENT 1: DATA FETCHER
 # ==========================================
 def data_fetcher_agent(state: AgentState) -> Dict[str, Any]:
     ticker = state["ticker"]
@@ -201,15 +201,14 @@ def data_fetcher_agent(state: AgentState) -> Dict[str, Any]:
         end=state["end_date"],
         interval=interval,
         multi_level_index=False,
+        progress=False,
     )
     df.dropna(inplace=True)
     if df.empty:
         raise ValueError(
-            f"No data returned for '{ticker}' at timeframe '{interval}'. "
-            "Check the ticker symbol (add .NS for NSE) or shorten the date range for intraday intervals."
+            f"No data returned for '{ticker}' at timeframe '{interval}'."
         )
 
-    # Remove timezone info so Backtrader & Excel handle intraday timestamps cleanly
     if df.index.tz is not None:
         df.index = df.index.tz_localize(None)
 
@@ -219,7 +218,7 @@ def data_fetcher_agent(state: AgentState) -> Dict[str, Any]:
 
 
 # ==========================================
-# AGENT 2: BACKTESTER
+# AGENT 2: BACKTESTER (No Buy & Hold)
 # ==========================================
 def backtester_agent(state: AgentState) -> Dict[str, Any]:
     df = pd.read_csv(state["data_file"], index_col=0, parse_dates=True)
@@ -234,21 +233,6 @@ def backtester_agent(state: AgentState) -> Dict[str, Any]:
     results = []
     all_trade_logs: Dict[str, List[Dict[str, Any]]] = {}
     equity_df = pd.DataFrame(index=df.index)
-
-    bh_curve = (df["Close"] / df["Close"].iloc[0]) * initial_cash
-    equity_df["Buy_and_Hold"] = bh_curve
-    bh_return = ((bh_curve.iloc[-1] - initial_cash) / initial_cash) * 100
-    bh_drawdown = ((bh_curve - bh_curve.cummax()) / bh_curve.cummax()).min() * 100
-
-    results.append({
-        "Strategy": "Buy_and_Hold",
-        "Starting_Cash": initial_cash,
-        "Ending_Value": round(float(bh_curve.iloc[-1]), 2),
-        "Total_Return_Pct": round(float(bh_return), 2),
-        "Max_Drawdown_Pct": round(float(abs(bh_drawdown)), 2),
-        "Sharpe_Ratio": 0.0,
-        "Total_Trades": 1,
-    })
 
     active_strategies: Dict[str, type] = {}
     for item in state["strategies_to_run"]:
@@ -301,6 +285,7 @@ def backtester_agent(state: AgentState) -> Dict[str, Any]:
 
         all_trade_logs[strat_name] = trade_store
         results.append({
+            "Ticker": state["ticker"],
             "Strategy": strat_name,
             "Starting_Cash": initial_cash,
             "Ending_Value": round(end_val, 2),
@@ -339,7 +324,7 @@ def reporting_agent(state: AgentState) -> Dict[str, Any]:
         all_rows = []
         for sname, tlist in state["trade_logs"].items():
             for t in tlist:
-                row = {"Strategy": sname}
+                row = {"Ticker": state["ticker"], "Strategy": sname}
                 row.update(t)
                 all_rows.append(row)
         if all_rows:
@@ -355,19 +340,26 @@ def reporting_agent(state: AgentState) -> Dict[str, Any]:
         cell.fill = header_fill
         cell.font = header_font
 
-    bar_chart = BarChart()
-    bar_chart.title = f"{state['ticker']} ({interval}) - Total Return (%)"
-    bar_chart.add_data(Reference(ws_sum, min_col=4, min_row=1, max_row=len(results_df) + 1), titles_from_data=True)
-    bar_chart.set_categories(Reference(ws_sum, min_col=1, min_row=2, max_row=len(results_df) + 1))
-    ws_sum.add_chart(bar_chart, "A8")
+    if len(results_df) > 0:
+        bar_chart = BarChart()
+        bar_chart.title = f"{state['ticker']} ({interval}) - Total Return (%)"
+        bar_chart.add_data(
+            Reference(ws_sum, min_col=5, min_row=1, max_row=len(results_df) + 1),
+            titles_from_data=True,
+        )
+        bar_chart.set_categories(
+            Reference(ws_sum, min_col=2, min_row=2, max_row=len(results_df) + 1)
+        )
+        ws_sum.add_chart(bar_chart, "A8")
 
-    line_chart = LineChart()
-    line_chart.title = f"{state['ticker']} ({interval}) - Equity Curves"
-    line_chart.add_data(
-        Reference(ws_eq, min_col=2, max_col=len(equity_df.columns) + 1, min_row=1, max_row=len(equity_df) + 1),
-        titles_from_data=True
-    )
-    ws_sum.add_chart(line_chart, "J8")
+    if len(equity_df.columns) > 0:
+        line_chart = LineChart()
+        line_chart.title = f"{state['ticker']} ({interval}) - Equity Curves"
+        line_chart.add_data(
+            Reference(ws_eq, min_col=2, max_col=len(equity_df.columns) + 1, min_row=1, max_row=len(equity_df) + 1),
+            titles_from_data=True,
+        )
+        ws_sum.add_chart(line_chart, "J8")
     wb.save(excel_path)
 
     dashboard_path = f"{ticker}_{interval}_Dashboard.html"
@@ -385,7 +377,7 @@ def reporting_agent(state: AgentState) -> Dict[str, Any]:
 
     best_strat = results_df.sort_values(by="Total_Return_Pct", ascending=False).iloc[0]
     summary = (
-        f"Backtest complete for {state['ticker']} [{interval}]. Best performer: "
+        f"Backtest complete for {state['ticker']} [{interval}]. Best strategy: "
         f"{best_strat['Strategy']} ({best_strat['Total_Return_Pct']}% return, "
         f"{best_strat['Max_Drawdown_Pct']}% max drawdown)."
     )
