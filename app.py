@@ -47,6 +47,7 @@ TIMEFRAMES = {
     "1 Hour (1h) - Max 2 yrs": "1h",
     "15 Min (15m) - Max 60 days": "15m",
     "5 Min (5m) - Max 60 days": "5m",
+    "Custom Timeframe...": "custom",
 }
 
 STARTER_TEMPLATE = """import backtrader as bt
@@ -125,12 +126,34 @@ with st.sidebar:
     tf_label = st.selectbox("Timeframe (Candle Interval)", list(TIMEFRAMES.keys()), index=0)
     interval = TIMEFRAMES[tf_label]
 
-    if interval in ("5m", "15m"):
-        default_start = date.today() - timedelta(days=55)
-        st.caption("ℹ️ Yahoo Finance typically limits 5m/15m history to the last ~60 days.")
-    elif interval == "1h":
+    if interval == "custom":
+        col_n, col_u = st.columns(2)
+        with col_n:
+            tf_num = st.number_input("Value", min_value=1, max_value=120, value=4, step=1)
+        with col_u:
+            tf_unit = st.selectbox(
+                "Unit",
+                ["m", "h", "d", "wk", "mo"],
+                index=1,
+                format_func=lambda x: {
+                    "m": "Minutes",
+                    "h": "Hours",
+                    "d": "Days",
+                    "wk": "Weeks",
+                    "mo": "Months",
+                }[x],
+            )
+        interval = f"{int(tf_num)}{tf_unit}"
+        st.caption(f"⏱️ Using custom timeframe: **`{interval}`**")
+
+    if interval.endswith("m") and interval != "1mo":
+        default_start = date.today() - timedelta(
+            days=5 if interval in ("1m", "2m", "3m", "4m", "6m", "7m") else 55
+        )
+        st.caption("ℹ️ Yahoo Finance typically limits 1m history to ~7 days and 5m/15m history to ~60 days.")
+    elif interval.endswith("h"):
         default_start = date.today() - timedelta(days=365)
-        st.caption("ℹ️ Yahoo Finance typically limits 1h history to the last ~730 days.")
+        st.caption("ℹ️ Yahoo Finance typically limits hourly history to ~730 days.")
     else:
         default_start = date.today() - timedelta(days=3 * 365)
 
@@ -168,7 +191,6 @@ with st.sidebar:
 
     saved_files = list_saved_strategy_files()
 
-    # Quick delete control for saved strategies
     if saved_files:
         with st.expander("🗑️ Manage / Remove Saved Strategies"):
             to_delete = st.selectbox(
@@ -438,7 +460,6 @@ with tab_editor:
                 st.error("Please enter a valid filename.")
             else:
                 try:
-                    # Validate Python syntax before saving
                     ast.parse(code_input)
                     saved_name = save_strategy_code(filename_input, code_input)
                     st.success(f"Saved '{saved_name}'! Select it in the sidebar to backtest.")
